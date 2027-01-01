@@ -23,6 +23,7 @@ from .robustness import (
     MC_SCOPES, MC_SHUFFLE, MIN_SPLIT_BARS, WF_OBJECTIVES, WF_PARAMS,
     WalkForwardResult, monte_carlo_trades, run_split, walk_forward,
 )
+from .balance import BalanceParams, balance_walk_forward, BALANCE_WF_PARAMS, BALANCE_WF_GRIDS
 from .strategy import CONDITIONS
 
 
@@ -897,7 +898,51 @@ def _render_wf_result(wf: WalkForwardResult) -> None:
 
 
 def _render_walk_forward(bars: pd.DataFrame, long_sig, short_sig, config,
-                         preset_name: str) -> None:
+                         preset_name: str, balance_mode: bool = False,
+                         balance_params=None) -> None:
+    if balance_mode:
+        st.caption(
+            "Balance walk-forward: regenerate level-based signals for each candidate "
+            "strategy parameter on the training segment, pick the best, then trade the "
+            "next untouched test segment. Test windows compound into one OOS equity curve."
+        )
+        param_options = list(BALANCE_WF_PARAMS.keys())
+        if st.session_state.get("bwf_param") not in param_options:
+            st.session_state["bwf_param"] = "stop_buf_atr"
+        with st.form("bwf_form"):
+            c1,c2,c3 = st.columns(3)
+            n_windows = c1.slider("Test windows", 2, 8, 6, 1, key="bwf_windows")
+            test_pct = c2.slider("Test share per window (%)", 20, 50, 33, 1, key="bwf_test_pct")
+            anchored_label = c3.selectbox("Training window", options=["rolling","anchored"],
+                format_func=lambda x: "Rolling" if x=="rolling" else "Anchored", key="bwf_mode")
+            c4,c5 = st.columns(2)
+            param = c4.selectbox("Parameter to optimise", options=param_options,
+                format_func=lambda k: BALANCE_WF_PARAMS.get(k,k), key="bwf_param")
+            objective = c5.selectbox("Objective", options=list(WF_OBJECTIVES.keys()),
+                format_func=lambda k: WF_OBJECTIVES[k], key="bwf_objective")
+            grid_default = BALANCE_WF_GRIDS.get(param, (0.15,0.25,0.5))
+            grid_txt = st.text_input("Grid values (comma-separated)", value=", ".join(str(g) for g in grid_default), key="bwf_grid")
+            submitted = st.form_submit_button("Run walk-forward", type="primary", icon=":material/fast_forward:")
+        if submitted:
+            try:
+                grid = tuple(float(x.strip()) for x in grid_txt.split(",") if x.strip())
+                with st.spinner("Running balance walk-forward..."):
+                    wf = balance_walk_forward(
+                        bars, config, base_params=balance_params or BalanceParams(),
+                        param=param, grid=grid, n_windows=int(n_windows),
+                        test_pct=float(test_pct)/100.0, anchored=(anchored_label=="anchored"),
+                        objective=objective)
+                st.session_state["bwf_result"] = wf
+            except Exception as exc:
+                st.session_state["bwf_error"] = str(exc)
+        if st.session_state.get("bwf_error"):
+            st.error(st.session_state["bwf_error"])
+        wf = st.session_state.get("bwf_result")
+        if wf is not None:
+            _render_wf_result(wf)
+        else:
+            st.caption("Set windows/grid and press **Run walk-forward**.")
+        return
     st.caption(
         "Optimise one exit parameter on each training segment, then trade the "
         "next untouched test segment with the chosen value. Test windows are "
@@ -1236,7 +1281,8 @@ def _render_monte_carlo(result, split, config, bars: pd.DataFrame) -> None:
 
 def render_robustness_tab(result, metrics: dict, bars: pd.DataFrame,
                           long_sig, short_sig, config,
-                          preset_name: str = "") -> None:
+                          preset_name: str = "", balance_mode: bool = False,
+                          balance_params=None) -> None:
     """Robustness checks: IS/OOS split, walk-forward and Monte Carlo."""
     if preset_name:
         st.markdown(f"**Robustness checks for:** {preset_name}")
@@ -1253,6 +1299,7 @@ def render_robustness_tab(result, metrics: dict, bars: pd.DataFrame,
     with sub_is:
         split = _render_is_oos(result, metrics, bars, long_sig, short_sig, config)
     with sub_wf:
-        _render_walk_forward(bars, long_sig, short_sig, config, preset_name)
+        _render_walk_forward(bars, long_sig, short_sig, config, preset_name,
+                             balance_mode=balance_mode, balance_params=balance_params)
     with sub_mc:
         _render_monte_carlo(result, split, config, bars)

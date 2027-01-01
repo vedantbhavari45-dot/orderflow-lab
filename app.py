@@ -31,6 +31,7 @@ from oflow.strategy import (
     CONDITIONS, LONG_KEYS, PRESETS, PRESET_NAMES, SHORT_KEYS,
     build_entry_signals,
 )
+from oflow.balance import BalanceParams, apply_balance
 from oflow.engine import run_backtest
 from oflow.metrics import compact_number, compute_metrics
 
@@ -127,10 +128,20 @@ def init_state() -> None:
         "fee_bps": 0.5,
         "slippage": 1.0,
         # strategy
+        "strategy_mode": "conditions",
         "preset_name": DEFAULT_PRESET,
         "long_conds": list(p.long),
         "short_conds": list(p.short),
         "combine_mode": p.combine,
+        # balance strategy
+        "bal_adx_1h": 25.0,
+        "bal_adx_4h": 25.0,
+        "bal_touch_atr": 0.25,
+        "bal_stop_buf": 0.25,
+        "bal_min_rr": 1.0,
+        "bal_entry_end": 900,
+        "bal_confirm_abs": True,
+        "bal_confirm_climax": True,
         # indicators
         "imb_ratio": 3.0,
         "stack_len": 3,
@@ -405,31 +416,57 @@ with st.sidebar:
                          key="slippage")
 
     # --- Strategy ----------------------------------------------------------
-    with st.expander("4 · Strategy conditions", expanded=False):
-        st.selectbox(
-            "Strategy preset", options=PRESET_NAMES, key="preset_name",
-            on_change=apply_preset,
-        )
-        preset = PRESETS.get(st.session_state.preset_name)
-        if preset:
-            st.caption(preset.description)
+    with st.expander("4 ? Strategy conditions", expanded=False):
         st.segmented_control(
-            "Combine conditions with",
-            options=["all", "any"],
-            format_func=lambda x: "All must hold (AND)" if x == "all"
-            else "Any can trigger (OR)",
-            key="combine_mode",
+            "Strategy mode",
+            options=["conditions", "balance"],
+            format_func=lambda x: "Condition builder" if x == "conditions" else "Balance NY key-level fade (IVB)",
+            key="strategy_mode",
         )
-        st.multiselect(
-            "Long entry conditions", options=LONG_KEYS,
-            format_func=lambda k: CONDITIONS[k].label,
-            key="long_conds", on_change=mark_custom,
-        )
-        st.multiselect(
-            "Short entry conditions", options=SHORT_KEYS,
-            format_func=lambda k: CONDITIONS[k].label,
-            key="short_conds", on_change=mark_custom,
-        )
+        if st.session_state.strategy_mode == "balance":
+            st.caption(
+                "Mechanical NY IB/key-level fade: 4h/1h pivots + PDH/PDL + ONH/ONL + IBH/IBL, "
+                "ADX balance filter, absorption/exhaustion confirmation, target = next IVB ladder level, "
+                "flatten at 16:00 ET. Uses per-bar level exits (level stop/target override fixed distances)."
+            )
+            c1, c2 = st.columns(2)
+            c1.number_input("ADX max 1h (balance)", min_value=5.0, max_value=100.0, step=1.0, key="bal_adx_1h")
+            c2.number_input("ADX max 4h (balance)", min_value=5.0, max_value=100.0, step=1.0, key="bal_adx_4h")
+            c3, c4 = st.columns(2)
+            c3.number_input("Touch tolerance (x ATR)", min_value=0.0, max_value=2.0, step=0.05, key="bal_touch_atr")
+            c4.number_input("Stop buffer (x ATR)", min_value=0.0, max_value=2.0, step=0.05, key="bal_stop_buf")
+            c5, c6 = st.columns(2)
+            c5.number_input("Min reward:risk", min_value=0.0, max_value=10.0, step=0.1, key="bal_min_rr")
+            c6.selectbox("Entry cut-off (ET)", options=[840, 870, 900, 930],
+                         format_func=lambda m: f"{m//60:02d}:{m%60:02d}", key="bal_entry_end")
+            st.toggle("Use absorption confirmation", key="bal_confirm_abs")
+            st.toggle("Use exhaustion confirmation", key="bal_confirm_climax")
+            preset = None
+        else:
+            st.selectbox(
+                "Strategy preset", options=PRESET_NAMES, key="preset_name",
+                on_change=apply_preset,
+            )
+            preset = PRESETS.get(st.session_state.preset_name)
+            if preset:
+                st.caption(preset.description)
+            st.segmented_control(
+                "Combine conditions with",
+                options=["all", "any"],
+                format_func=lambda x: "All must hold (AND)" if x == "all"
+                else "Any can trigger (OR)",
+                key="combine_mode",
+            )
+            st.multiselect(
+                "Long entry conditions", options=LONG_KEYS,
+                format_func=lambda k: CONDITIONS[k].label,
+                key="long_conds", on_change=mark_custom,
+            )
+            st.multiselect(
+                "Short entry conditions", options=SHORT_KEYS,
+                format_func=lambda k: CONDITIONS[k].label,
+                key="short_conds", on_change=mark_custom,
+            )
 
     # --- Indicator tuning --------------------------------------------------
     with st.expander("5 · Indicator tuning"):
@@ -538,11 +575,40 @@ bars, footprint = cached_market(
 )
 
 # --- Build strategy + run backtest ----------------------------------------
-long_keys = list(st.session_state.long_conds)
-short_keys = list(st.session_state.short_conds)
-combine = st.session_state.combine_mode
-
-long_sig, short_sig = build_entry_signals(bars, long_keys, short_keys, combine)
+balance_mode = st.session_state.strategy_mode == "balance"
+balance_result = None
+bal_params = None
+if balance_mode:
+    confs = []
+    if st.session_state.bal_confirm_abs:
+        confs.append("abs")
+    if st.session_state.bal_confirm_climax:
+        confs.append("climax")
+    if not confs:
+        confs = ["abs", "climax"]
+    bal_params = BalanceParams(
+        adx_max_1h=float(st.session_state.bal_adx_1h),
+        adx_max_4h=float(st.session_state.bal_adx_4h),
+        touch_atr=float(st.session_state.bal_touch_atr),
+        stop_buf_atr=float(st.session_state.bal_stop_buf),
+        min_rr=float(st.session_state.bal_min_rr),
+        entry_end_minutes=int(st.session_state.bal_entry_end),
+        confirmations=tuple(confs),
+    )
+    balance_result = apply_balance(bars, bal_params, attach_levels=True)
+    bars = balance_result.bars
+    long_sig, short_sig = balance_result.long_signal, balance_result.short_signal
+    long_keys, short_keys, combine = [], [], "all"
+    preset_name = "Balance NY key-level fade (IVB)"
+    preset_desc = bal_params.describe()
+else:
+    long_keys = list(st.session_state.long_conds)
+    short_keys = list(st.session_state.short_conds)
+    combine = st.session_state.combine_mode
+    long_sig, short_sig = build_entry_signals(bars, long_keys, short_keys, combine)
+    preset_name = st.session_state.preset_name
+    preset = PRESETS.get(preset_name)
+    preset_desc = preset.description if preset else ""
 
 config = BacktestConfig(
     initial_capital=float(st.session_state.capital),
@@ -622,16 +688,20 @@ with tab_profile:
     dashboard.render_profile_tab(footprint, bars)
 
 with tab_bt:
+    if balance_mode and balance_result is not None:
+        st.caption(f"Balance signals: {balance_result.stats.get('signals_long',0)} long / {balance_result.stats.get('signals_short',0)} short ? balanced bars {balance_result.stats.get('balanced_share_pct',0):.1f}% of after-IB window")
     dashboard.render_backtest_tab(
-        result, metrics, st.session_state.preset_name,
-        preset.description if preset else "",
+        result, metrics, preset_name,
+        preset_desc,
         long_keys, short_keys, combine,
     )
 
 with tab_rob:
     dashboard.render_robustness_tab(
         result, metrics, bars, long_sig, short_sig, config,
-        st.session_state.preset_name,
+        preset_name,
+        balance_mode=balance_mode,
+        balance_params=bal_params if balance_mode else None,
     )
 
 with tab_trades:
@@ -650,7 +720,7 @@ with tab_trades:
           else f"Fixed {config.fixed_qty:g} units")),
         ("Fees / slippage",
          f"{config.fee_bps:g} bps/side · {config.slippage_ticks:g} ticks"),
-        ("Strategy preset", st.session_state.preset_name),
+        ("Strategy preset", preset_name),
         ("Long conditions", _labels(long_keys)),
         ("Short conditions", _labels(short_keys)),
         ("Condition combine", "AND (all)" if combine == "all" else "OR (any)"),
