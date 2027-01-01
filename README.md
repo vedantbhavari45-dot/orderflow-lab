@@ -39,8 +39,8 @@ chart and the backtest work immediately.
 ### Run the tests
 
 ```bash
-python tests/test_core.py     # 18 engine/indicator/data tests
-python tests/test_app.py      # 6 headless Streamlit UI tests
+python tests/test_core.py     # 23 engine/indicator/data/robustness tests
+python tests/test_app.py      # 8 headless Streamlit UI tests
 ```
 
 or with pytest (after `pip install pytest`):
@@ -145,6 +145,47 @@ Deliberately simple and conservative:
   equity vs buy-and-hold with drawdown, and per-trade P&L.
 * Download **trades CSV**, **equity CSV**, and a self-contained **HTML report**.
 
+### Robustness tests (`oflow/robustness.py`, **Robustness** tab)
+
+One backtest is a single draw. Three complementary checks show how fragile or
+robust the result is:
+
+* **In-sample / out-of-sample split** — pick the in-sample share (50–90% of
+  bars). Indicators are computed once on the full history **causally** and
+  sliced, so the out-of-sample segment has warm indicators and no look-ahead;
+  each segment is then traded independently from flat with the same initial
+  capital. Reports IS, OOS and full-period metrics side by side, **walk-forward
+  efficiency** (OOS return ÷ IS return) and a heuristic verdict (held up /
+  weaker / failed / not enough trades).
+* **Walk-forward analysis** — the tail of the data is cut into 2–6 contiguous
+  test windows, each preceded by its own training segment (rolling fixed
+  length or anchored/expanding). On every training segment one exit parameter
+  (stop, target, trailing stop or time exit) is grid-searched for the chosen
+  objective (net profit, profit factor, Sharpe, expectancy or
+  return/drawdown); only the winner is applied to the following untouched
+  test window. Test windows compound into a single stitched out-of-sample
+  equity curve, with per-window table, profitable-window share, parameter
+  stability and walk-forward efficiency. Results are cached, and a banner
+  warns when settings changed after a run.
+* **Monte Carlo simulation** — resample or reorder the realised trades
+  (bootstrap with replacement = sampling + sequence risk; shuffle order =
+  sequence risk only) and compound each trade's return on equity at entry:
+  * 200–5,000 simulated paths with a 5/25/50/75/95 percentile fan chart,
+    median path and observed backtest overlaid;
+  * histograms of total return and max drawdown with the observed values
+    marked;
+  * probability of profit, 5th/95th percentile return, median and worst-5%
+    drawdown, probability of a drawdown deeper than observed, and **risk of
+    ruin** for a configurable threshold (% of starting capital);
+  * scope selector: all trades, in-sample trades, or out-of-sample trades
+    (the split set in the IS/OOS sub-tab);
+  * percentile equity path table, trade-level model notes and CSV download.
+
+All three are **heuristics, not proof**: they use the trades that happened,
+so they cannot reveal an edge that is not in the sample, and walk-forward
+optimisation still fits settings to historical data. Check results across
+nearby grid values, presets and data sources before trusting a strategy.
+
 ---
 
 ## Project layout
@@ -168,6 +209,7 @@ orderflow_lab/
 │   ├── strategy.py        # condition registry, presets, signal combination
 │   ├── engine.py          # bar-replay backtester
 │   ├── metrics.py         # performance statistics
+│   ├── robustness.py      # IS/OOS split, walk-forward, Monte Carlo
 │   ├── charts.py          # Plotly figures
 │   ├── dashboard.py       # Streamlit tab renderers
 │   └── report.py          # standalone HTML report

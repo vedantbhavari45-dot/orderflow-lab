@@ -149,6 +149,13 @@ def init_state() -> None:
         "max_bars": int(p.max_bars),
         "exit_opp": bool(p.exit_opposite),
         "allow_flip": bool(p.allow_flip),
+        # robustness
+        "rob_split_pct": 70,
+        "mc_scope": "all",
+        "mc_method": "bootstrap",
+        "mc_sims": 1000,
+        "mc_seed": 42,
+        "mc_ruin": 50,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -600,8 +607,8 @@ st.caption(
 )
 
 # --- Tabs ------------------------------------------------------------------
-tab_charts, tab_foot, tab_profile, tab_bt, tab_trades, tab_data = st.tabs([
-    "Charts", "Footprint lab", "Volume profile", "Backtest",
+tab_charts, tab_foot, tab_profile, tab_bt, tab_rob, tab_trades, tab_data = st.tabs([
+    "Charts", "Footprint lab", "Volume profile", "Backtest", "Robustness",
     "Trades & report", "Data",
 ])
 
@@ -619,6 +626,12 @@ with tab_bt:
         result, metrics, st.session_state.preset_name,
         preset.description if preset else "",
         long_keys, short_keys, combine,
+    )
+
+with tab_rob:
+    dashboard.render_robustness_tab(
+        result, metrics, bars, long_sig, short_sig, config,
+        st.session_state.preset_name,
     )
 
 with tab_trades:

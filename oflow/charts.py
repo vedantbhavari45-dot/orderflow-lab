@@ -32,6 +32,22 @@ def _base_layout(fig: go.Figure, height: int, title: str | None = None) -> go.Fi
     return fig
 
 
+def _legend_below(fig: go.Figure, height: int, top: int = 48,
+                  bottom: int = 130, y: float = -0.16) -> go.Figure:
+    """Place the horizontal legend below the plot area.
+
+    Titled figures and subplot grids share the top margin with subplot
+    titles, so the robustness charts move the legend under the x-axis and
+    reserve bottom margin for it.
+    """
+    fig.update_layout(
+        height=height,
+        legend=dict(orientation="h", yanchor="top", y=y, x=0),
+        margin=dict(l=10, r=10, t=top, b=bottom),
+    )
+    return fig
+
+
 # ---------------------------------------------------------------------------
 # Main chart: candles + delta + CVD
 # ---------------------------------------------------------------------------
@@ -387,4 +403,268 @@ def trade_pnl_figure(trades: pd.DataFrame) -> go.Figure:
     fig.update_xaxes(title_text="Trade #")
     fig.update_yaxes(title_text="Net PnL (after costs)")
     _base_layout(fig, 320, "Per-trade net PnL")
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Robustness: in-sample / out-of-sample split
+# ---------------------------------------------------------------------------
+
+def is_oos_figure(bars: pd.DataFrame, split, full_equity: pd.DataFrame | None = None) -> go.Figure:
+    """Price with IS / OOS regions plus rebased equity curves per period."""
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True,
+        row_heights=[0.34, 0.66], vertical_spacing=0.07,
+        subplot_titles=(
+            "Price with in-sample and out-of-sample regions",
+            "Equity rebased to 100 at each period's start",
+        ),
+    )
+    if bars is None or bars.empty or split is None:
+        _base_layout(fig, 420, "No split data")
+        return fig
+
+    t0 = bars["start_time"].iloc[0]
+    t1 = bars["start_time"].iloc[-1]
+    split_time = split.split_time if split.split_time is not None else t1
+
+    fig.add_trace(go.Scatter(
+        x=bars["start_time"], y=bars["close"], name="Close",
+        line=dict(width=1.3, color="rgba(41,98,255,0.85)"),
+    ), row=1, col=1)
+    fig.add_vrect(
+        x0=t0, x1=split_time, fillcolor=BLUE, opacity=0.08, layer="below",
+        line_width=0, row=1, col=1,
+    )
+    fig.add_vrect(
+        x0=split_time, x1=t1, fillcolor=GOLD, opacity=0.10, layer="below",
+        line_width=0, row=1, col=1,
+    )
+    # Region labels use axis-domain coordinates: an annotation pinned exactly
+    # at the last timestamp can fall outside the auto range and vanish.
+    for x, text, anchor in (
+        (0.012, "In-sample", "left"), (0.988, "Out-of-sample", "right"),
+    ):
+        fig.add_annotation(
+            x=x, xref="x domain", y=1.0, yref="y domain", text=text,
+            showarrow=False, xanchor=anchor, yanchor="top",
+            font=dict(size=11), row=1, col=1,
+        )
+    fig.add_vline(x=split_time, line_width=1.2, line_dash="dash",
+                  line_color="rgba(128,128,128,0.8)")
+
+    def _rebased(eq: pd.DataFrame) -> pd.Series:
+        e = eq["equity"].astype(float)
+        return e / float(e.iloc[0]) * 100.0
+
+    if full_equity is not None and not full_equity.empty:
+        fig.add_trace(go.Scatter(
+            x=full_equity["time"], y=_rebased(full_equity),
+            name="Full period", line=dict(width=1.5, color="gray", dash="dash"),
+        ), row=2, col=1)
+    if not split.is_result.equity.empty:
+        fig.add_trace(go.Scatter(
+            x=split.is_result.equity["time"],
+            y=_rebased(split.is_result.equity),
+            name="In-sample equity", line=dict(width=2.3, color=BLUE),
+        ), row=2, col=1)
+    if not split.oos_result.equity.empty:
+        fig.add_trace(go.Scatter(
+            x=split.oos_result.equity["time"],
+            y=_rebased(split.oos_result.equity),
+            name="Out-of-sample equity", line=dict(width=2.3, color=GOLD),
+        ), row=2, col=1)
+    fig.add_hline(y=100, line_dash="dot", line_width=1,
+                  line_color="rgba(128,128,128,0.55)", row=2, col=1)
+
+    fig.update_yaxes(title_text="Price", row=1, col=1)
+    fig.update_yaxes(title_text="Rebased equity", row=2, col=1)
+    _base_layout(fig, 660)
+    _legend_below(fig, 700, top=52, bottom=140, y=-0.17)
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Robustness: walk-forward analysis
+# ---------------------------------------------------------------------------
+
+def walk_forward_figure(equity: pd.DataFrame, windows: pd.DataFrame,
+                        param_label: str = "") -> go.Figure:
+    """Stitched out-of-sample equity and drawdown with one band per window."""
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True,
+        row_heights=[0.72, 0.28], vertical_spacing=0.05,
+        subplot_titles=("Stitched walk-forward equity", "Drawdown"),
+    )
+    if equity is None or equity.empty:
+        _base_layout(fig, 420, "No walk-forward equity data")
+        return fig
+
+    if windows is not None and not windows.empty:
+        t_first = pd.Timestamp(equity["time"].iloc[0])
+        t_last = pd.Timestamp(equity["time"].iloc[-1])
+        span = (t_last - t_first).total_seconds()
+        for i, (_, row) in enumerate(windows.iterrows()):
+            x0, x1 = row["test_start"], row["test_end"]
+            fill = "rgba(41,98,255,0.06)" if i % 2 == 0 else "rgba(245,166,35,0.07)"
+            label = f"W{int(row['window'])}"
+            if param_label:
+                val = row["param_value"]
+                val_txt = f"{int(val)}" if param_label.lower().startswith("time") else f"{float(val):g}"
+                label = f"{label} · {val_txt}"
+            # Shade both rows with no built-in annotation (passing
+            # annotation_text=None would make Plotly insert "new text").
+            fig.add_vrect(
+                x0=x0, x1=x1, fillcolor=fill, opacity=0.9, layer="below",
+                line_width=0, row=1, col=1,
+            )
+            fig.add_vrect(
+                x0=x0, x1=x1, fillcolor=fill, opacity=0.9, layer="below",
+                line_width=0, row=2, col=1,
+            )
+            # Label each window in axis-domain coordinates so a label pinned
+            # at the very first/last timestamp can never fall outside the
+            # auto range and disappear.
+            if span and np.isfinite(span) and span > 0:
+                frac = (
+                    pd.Timestamp(row["test_start"]) - t_first
+                ).total_seconds() / span
+            else:
+                frac = i / max(len(windows), 1)
+            frac = float(np.clip(frac, 0.004, 0.996))
+            fig.add_annotation(
+                x=frac, xref="x domain", y=1.0, yref="y domain", text=label,
+                showarrow=False, xanchor="left", yanchor="top",
+                font=dict(size=10), row=1, col=1,
+            )
+
+    fig.add_trace(go.Scatter(
+        x=equity["time"], y=equity["equity"], name="Walk-forward equity",
+        line=dict(width=2.0, color=BLUE),
+    ), row=1, col=1)
+    if "benchmark" in equity.columns:
+        fig.add_trace(go.Scatter(
+            x=equity["time"], y=equity["benchmark"], name="Buy & hold (test span)",
+            line=dict(width=1.2, color="gray", dash="dash"),
+        ), row=1, col=1)
+    dd = equity["drawdown"] * 100.0 if "drawdown" in equity.columns else (
+        equity["equity"] / equity["equity"].cummax() - 1.0
+    ) * 100.0
+    fig.add_trace(go.Scatter(
+        x=equity["time"], y=dd, name="Drawdown %",
+        line=dict(width=1.2, color=RED),
+        fill="tozeroy", fillcolor="rgba(242,54,69,0.15)",
+    ), row=2, col=1)
+
+    fig.update_yaxes(title_text="Equity", row=1, col=1)
+    fig.update_yaxes(title_text="DD %", row=2, col=1)
+    _base_layout(fig, 640)
+    _legend_below(fig, 680, top=44, bottom=120, y=-0.17)
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Robustness: Monte Carlo fan chart and histograms
+# ---------------------------------------------------------------------------
+
+def monte_carlo_fan_figure(mc) -> go.Figure:
+    """Percentile fan of simulated equity paths with the observed path."""
+    fig = go.Figure()
+    pct = getattr(mc, "percentiles", None)
+    if pct is None or pct.empty:
+        _base_layout(fig, 420, "No Monte Carlo data")
+        return fig
+
+    x = pct.index.to_numpy()
+    paths = getattr(mc, "sample_paths", None)
+    if paths is not None and len(paths):
+        xs: list = []
+        ys: list = []
+        for row in paths:
+            xs.extend(x.tolist())
+            xs.append(None)
+            ys.extend(np.asarray(row, dtype=float).tolist())
+            ys.append(None)
+        fig.add_trace(go.Scatter(
+            x=xs, y=ys, mode="lines", name="Simulated paths",
+            line=dict(width=1, color="rgba(41,98,255,0.10)"),
+            hoverinfo="skip", showlegend=False,
+        ))
+
+    fig.add_trace(go.Scatter(
+        x=x, y=pct["p95"], mode="lines", line=dict(width=0),
+        name="95th pct", showlegend=False,
+        hovertemplate="95th pct %{y:,.0f}<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=x, y=pct["p5"], mode="lines", line=dict(width=0),
+        fill="tonexty", fillcolor="rgba(41,98,255,0.13)",
+        name="5th–95th pct", hovertemplate="5th pct %{y:,.0f}<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=x, y=pct["p75"], mode="lines", line=dict(width=0),
+        name="75th pct", showlegend=False,
+        hovertemplate="75th pct %{y:,.0f}<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=x, y=pct["p25"], mode="lines", line=dict(width=0),
+        fill="tonexty", fillcolor="rgba(41,98,255,0.20)",
+        name="25th–75th pct", hovertemplate="25th pct %{y:,.0f}<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=x, y=pct["p50"], mode="lines", name="Median",
+        line=dict(width=2.1, color=BLUE),
+        hovertemplate="Median %{y:,.0f}<extra></extra>",
+    ))
+    if getattr(mc, "observed_equity", None) is not None:
+        fig.add_trace(go.Scatter(
+            x=np.arange(len(mc.observed_equity)), y=mc.observed_equity,
+            mode="lines", name="Observed backtest",
+            line=dict(width=2.5, color=GOLD),
+            hovertemplate="Observed %{y:,.0f}<extra></extra>",
+        ))
+    fig.add_hline(y=float(mc.initial_capital), line_dash="dot", line_width=1,
+                  line_color="rgba(128,128,128,0.65)")
+
+    fig.update_xaxes(title_text="Trade number")
+    fig.update_yaxes(title_text="Equity")
+    _base_layout(fig, 580)
+    _legend_below(
+        fig, 600, top=64, bottom=130, y=-0.20,
+    )
+    fig.update_layout(
+        title=dict(
+            text=f"Monte Carlo equity paths ({mc.n_sims:,} simulations)",
+            y=0.97, yanchor="top", x=0.5, xanchor="center",
+        ),
+    )
+    return fig
+
+
+def monte_carlo_hist_figure(values, observed: float | None, title: str,
+                            x_title: str, color: str,
+                            observed_label: str = "Observed",
+                            suffix: str = "%") -> go.Figure:
+    """Histogram of a simulated metric with the observed value marked."""
+    fig = go.Figure()
+    vals = np.asarray(values, dtype=float)
+    if vals.size == 0:
+        _base_layout(fig, 340, "No simulations")
+        return fig
+    fig.add_trace(go.Histogram(
+        x=vals, nbinsx=40, marker_color=color, opacity=0.72,
+        name="Simulated paths", showlegend=False,
+        hovertemplate="%{x:.2f}" + suffix + "<br>%{y} paths<extra></extra>",
+    ))
+    fig.add_vline(x=0, line_color="rgba(128,128,128,0.6)", line_dash="dot",
+                  line_width=1)
+    if observed is not None and np.isfinite(float(observed)):
+        fig.add_vline(
+            x=float(observed), line_color=GOLD, line_width=2.2,
+            annotation_text=f"{observed_label} {float(observed):+.2f}{suffix}",
+            annotation_position="top right",
+        )
+    fig.update_xaxes(title_text=x_title)
+    fig.update_yaxes(title_text="Simulations")
+    _base_layout(fig, 340, title)
     return fig

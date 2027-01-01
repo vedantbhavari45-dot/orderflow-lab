@@ -137,6 +137,54 @@ def test_app_footprint_slider():
         assert not at.exception, [e.value for e in at.exception]
 
 
+def test_app_robustness_tab_renders_and_controls():
+    at = AppTest.from_file(str(APP), default_timeout=120).run()
+    assert not at.exception, [e.value for e in at.exception]
+    # Default robustness view: IS/OOS chart, Monte Carlo fan + 2 histograms.
+    assert at.slider(key="rob_split_pct") is not None
+    assert at.selectbox(key="mc_scope") is not None
+    assert at.segmented_control(key="mc_method") is not None
+    assert len(at.get("plotly_chart")) >= 10
+    # Split slider feeds both the IS/OOS test and the Monte Carlo scopes.
+    at.slider(key="rob_split_pct").set_value(60).run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["rob_split_pct"] == 60
+    at.selectbox(key="mc_scope").select("oos").run()
+    assert not at.exception, [e.value for e in at.exception]
+    at.selectbox(key="mc_scope").select("is").run()
+    assert not at.exception, [e.value for e in at.exception]
+    at.segmented_control(key="mc_method").select("shuffle").run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["mc_method"] == "shuffle"
+    assert len(at.get("plotly_chart")) >= 10
+
+
+def test_app_walk_forward_runs():
+    at = AppTest.from_file(str(APP), default_timeout=180).run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.slider(key="wf_windows") is not None
+    # Stage a small, fast run: 2 windows x 3 grid values.
+    at.slider(key="wf_windows").set_value(2)
+    at.number_input(key="wf_values").set_value(3)
+    assert at.form_submit_button, "walk-forward form submit button missing"
+    at.form_submit_button[0].click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    # st.error is also used for the IS/OOS verdict banner, so check the
+    # walk-forward error slot specifically.
+    try:
+        wf_error = at.session_state["wf_error"]
+    except KeyError:
+        wf_error = None
+    assert not wf_error, wf_error
+    wf = at.session_state["wf_result"]
+    assert wf is not None
+    assert len(wf.windows) == 2
+    assert wf.n_windows == 2
+    assert len(wf.grid) == 3
+    # Walk-forward equity chart is rendered after the run.
+    assert len(at.get("plotly_chart")) >= 11
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
