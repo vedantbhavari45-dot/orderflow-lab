@@ -6,7 +6,14 @@ Execution model (deliberately conservative and explicit)
   (opposite signal) fill at the **next bar's open**, with slippage.
 * Protective stop / target orders are resting and fill **intrabar**.
   When both could be hit in one bar, the stop is assumed to fill first.
-  A stop is filled at the open when the bar gaps through it.
+  A stop is filled at the open when the bar gaps through it; a target
+  filled through the open gets the better open price.
+* Optional per-bar strategy levels: when the bars table carries
+  ``entry_stop`` / ``entry_target`` columns, a valid level on the correct
+  side of the fill price replaces the fixed tick/percent stop or target
+  for that trade (risk sizing then uses that stop distance). An optional
+  ``entry_deadline`` column forces a close at that bar's close
+  (``session_close``), e.g. flattening before the session bell.
 * Time exits and end-of-data exits fill at the bar close.
 * One position at a time; an opposite signal may optionally reverse it.
 * PnL uses a contract multiplier and fees are charged per side on notional.
@@ -35,6 +42,7 @@ class Position:
     entry_fee: float
     mfe: float = 0.0   # max favourable excursion, price units
     mae: float = 0.0   # max adverse excursion, price units (>= 0 magnitude)
+    deadline_bar: int | None = None  # forced close at this bar's close
 
 
 @dataclass
@@ -76,18 +84,23 @@ class BacktestEngine:
         self.equity_rows: list[dict] = []
         self.cash = float(config.initial_capital)
         self.pos: Position | None = None
-        # pending: ("entry", dir) or ("exit", reason, reverse_dir)
+        # pending: ("entry", dir, signal_bar) or
+        #          ("exit", reason, reverse_dir, signal_bar)
         self.pending: tuple | None = None
         self._trade_id = 0
         self._fallback_warned = False
+        self._times_np = None
 
     # -- sizing -------------------------------------------------------------
 
-    def _size(self, fill_price: float) -> float:
+    def _size(self, fill_price: float, stop_price: float | None = None) -> float:
         cfg = self.cfg
         if cfg.sizing_mode != SIZE_RISK:
             return float(cfg.fixed_qty)
-        dist = cfg.stop_distance(fill_price)
+        if stop_price is not None:
+            dist = abs(fill_price - stop_price)
+        else:
+            dist = cfg.stop_distance(fill_price)
         if dist is None or dist <= 0:
             dist = fill_price * 0.01  # fallback: 1% risk distance
             if not self._fallback_warned:
@@ -108,21 +121,88 @@ class BacktestEngine:
 
     # -- order handling -----------------------------------------------------
 
-    def _open(self, i: int, direction: int, raw_open: float) -> None:
+    def _bar_value(self, column: str, i: int) -> float | None:
+        """Finite float from an optional per-bar column, else None."""
+        if column not in self.bars.columns:
+            return None
+        try:
+            value = float(self.bars[column].iloc[i])
+        except (TypeError, ValueError):
+            return None
+        return value if np.isfinite(value) else None
+
+    def _deadline_bar(self, value) -> int | None:
+        """Convert a strategy deadline timestamp into a bar index.
+
+        The deadline is the moment the position must be flat (e.g. 16:00 ET
+        session close).  The engine closes at the close of the last bar whose
+        *start* is strictly before that moment.  Timestamps keep deadlines
+        valid when the bars table is sliced for IS/OOS or walk-forward runs.
+        """
+        if value is None:
+            return None
+        try:
+            ts = pd.Timestamp(value)
+        except (TypeError, ValueError):
+            return None
+        if pd.isna(ts):
+            return None
+        if ts.tz is not None:
+            ts = ts.tz_convert("UTC").tz_localize(None)
+        times = self._times_np
+        if times is None or len(times) == 0:
+            return None
+        target_ns = np.datetime64(ts.to_datetime64()).astype("datetime64[ns]").astype("int64")
+        times_ns = times.astype("datetime64[ns]").astype("int64")
+        idx = int(np.searchsorted(times_ns, target_ns, side="left")) - 1
+        if idx < 0:
+            idx = 0
+        return min(idx, len(times) - 1)
+
+    def _open(self, i: int, direction: int, raw_open: float,
+              signal_i: int | None = None) -> None:
+        """Open a position at bar ``i`` from the signal on bar ``signal_i``.
+
+        Optional strategy levels (``entry_stop``, ``entry_target``,
+        ``entry_deadline``) are read from the signal bar, because that is the
+        closed bar the decision was made on.  A strategy stop / target that is
+        already on the wrong side of the fill price (the market gapped through
+        the level) cancels the entry instead of silently using the fallback.
+        """
         cfg = self.cfg
         slip = cfg.slippage_ticks * cfg.tick_size
         fill = raw_open + direction * slip
-        qty = self._size(fill)
+        if signal_i is None:
+            signal_i = i - 1 if i > 0 else i
+
+        stop_ref = self._bar_value("entry_stop", signal_i)
+        if stop_ref is not None:
+            if (direction == 1 and stop_ref >= fill) or (
+                direction == -1 and stop_ref <= fill
+            ):
+                return
+            stop = stop_ref
+        else:
+            sd = cfg.stop_distance(fill)
+            stop = fill - direction * sd if sd else None
+
+        target_ref = self._bar_value("entry_target", signal_i)
+        if target_ref is not None:
+            if (direction == 1 and target_ref <= fill) or (
+                direction == -1 and target_ref >= fill
+            ):
+                return
+            target = target_ref
+        else:
+            td = cfg.target_distance(fill)
+            target = fill + direction * td if td else None
+
+        qty = self._size(fill, stop)
         if qty <= 0:
             return
 
         entry_fee = cfg.fee(fill, qty)
         self.cash -= entry_fee
-
-        sd = cfg.stop_distance(fill)
-        td = cfg.target_distance(fill)
-        stop = fill - direction * sd if sd else None
-        target = fill + direction * td if td else None
 
         if cfg.trailing_ticks > 0:
             trail = cfg.trailing_ticks * cfg.tick_size
@@ -134,6 +214,14 @@ class BacktestEngine:
             else:
                 stop = min(stop, trail_stop)
 
+        deadline_raw = None
+        if "entry_deadline" in self.bars.columns:
+            try:
+                deadline_raw = self.bars["entry_deadline"].iloc[signal_i]
+            except (IndexError, KeyError):
+                deadline_raw = None
+        deadline_bar = self._deadline_bar(deadline_raw)
+
         self.pos = Position(
             direction=direction,
             qty=qty,
@@ -144,6 +232,7 @@ class BacktestEngine:
             target=target,
             extreme=fill,
             entry_fee=entry_fee,
+            deadline_bar=deadline_bar,
         )
 
     def _close(self, i: int, raw_price: float, reason: str,
@@ -194,15 +283,15 @@ class BacktestEngine:
         self.pending = None
 
         if pending[0] == "exit":
-            _, reason, reverse_dir = pending
+            _, reason, reverse_dir, signal_i = pending
             if self.pos is not None:
                 self._close(i, open_px, reason)
             if reverse_dir and self.pos is None:
-                self._open(i, reverse_dir, open_px)
+                self._open(i, reverse_dir, open_px, signal_i)
         elif pending[0] == "entry":
-            direction = pending[1]
+            _, direction, signal_i = pending
             if self.pos is None:
-                self._open(i, direction, open_px)
+                self._open(i, direction, open_px, signal_i)
 
     def _check_intrabar(self, i: int, o: float, h: float,
                         l: float, c: float) -> None:
@@ -230,13 +319,16 @@ class BacktestEngine:
                 self._close(i, raw, "stop_loss")
                 return
 
-        # Profit target (limit order, no slippage).
+        # Profit target (limit order, no slippage).  A gap through the
+        # target fills the resting order at the better open price.
         if pos.target is not None:
             if pos.direction == 1 and h >= pos.target:
-                self._close(i, pos.target, "take_profit", limit=True)
+                raw = o if o > pos.target else pos.target
+                self._close(i, raw, "take_profit", limit=True)
                 return
             if pos.direction == -1 and l <= pos.target:
-                self._close(i, pos.target, "take_profit", limit=True)
+                raw = o if o < pos.target else pos.target
+                self._close(i, raw, "take_profit", limit=True)
                 return
 
     def _update_trailing(self, h: float, l: float) -> None:
@@ -263,9 +355,9 @@ class BacktestEngine:
     def _process_signals(self, i: int) -> None:
         if self.pos is None:
             if self.long[i] and not self.short[i]:
-                self.pending = ("entry", 1)
+                self.pending = ("entry", 1, i)
             elif self.short[i] and not self.long[i]:
-                self.pending = ("entry", -1)
+                self.pending = ("entry", -1, i)
             return
 
         pos = self.pos
@@ -273,7 +365,7 @@ class BacktestEngine:
                     or (pos.direction == -1 and self.long[i]))
         if opposite and self.cfg.exit_opposite:
             reverse = -pos.direction if self.cfg.allow_flip else 0
-            self.pending = ("exit", "opposite_signal", reverse)
+            self.pending = ("exit", "opposite_signal", reverse, i)
 
     # -- main loop ----------------------------------------------------------
 
@@ -296,12 +388,24 @@ class BacktestEngine:
         c = bars["close"].to_numpy(float)
         times = bars["start_time"]
         n = len(bars)
+        t = pd.to_datetime(times)
+        if t.dt.tz is not None:
+            t = t.dt.tz_convert("UTC").dt.tz_localize(None)
+        self._times_np = t.to_numpy()
 
         for i in range(n):
             self._process_open_orders(i, o[i])
 
             if self.pos is not None:
                 self._check_intrabar(i, o[i], h[i], l[i], c[i])
+
+            # Strategy deadline (e.g. flatten at the session close).
+            if (
+                self.pos is not None
+                and self.pos.deadline_bar is not None
+                and i >= self.pos.deadline_bar
+            ):
+                self._close(i, c[i], "session_close")
 
             # Time exit at the close of the max-bars bar.
             if self.pos is not None and self.cfg.max_bars > 0:
