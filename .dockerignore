@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+.git/
+.gitignore
+.venv/
+venv/
+.streamlit/secrets.toml
+server.log
+tests/
+*.md
+!README.md
+examples/*.zip
